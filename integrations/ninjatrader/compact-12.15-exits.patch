@@ -1,0 +1,765 @@
+--- a/MNQProtectionPanel.cs
++++ b/MNQProtectionPanel.cs
+@@ -55,7 +55,7 @@
+   double? breakoutAttemptedPrice;
+   DateTime breakoutBidAt,breakoutAskAt;
+   volatile bool runnerArmed,runnerPosition;
+-  bool runnerFault,runnerMoveSent,runnerManualBe;
++  bool runnerFault,runnerMoveSent;
+   int? runnerExpectedQuantity;
+   Order runnerStop;
+   sealed class RunnerBracket {public Order Stop,Target;public bool Reducing;}
+@@ -75,22 +75,21 @@
+    public int Direction, Quantity, Total;
+    public double Price, Limit;
+    public double? ManualPrice;
+-    public bool ResizeSent, CancelsSent, Sent, AutomaticBreakout, Fresh;
++    public bool ResizeSent, CancelsSent, Sent, AutomaticBreakout;
+    public DateTime Deadline;
+   }
+   BreakevenMove beMove;
+-  sealed class RecoveryExit
+-  {
+-   public Order Stop,Limit;
+-   public double Price;
+-   public int Total;
+-   public bool Awaiting,Closed;
++  sealed class SoloBreakeven
++  {
++   public int Quantity,Direction;
++   public double Average,Price;
+    public DateTime Deadline;
+-  }
+-  RecoveryExit recovery;
+-  DateTime breakevenRequestUntil;
+-  int breakevenRequestDirection,breakevenRequestQuantity;
+-  double breakevenRequestAverage;
++   public Order Keep,Sent;
++   public Order[] Previous;
++   public bool Mutated,Fill,Error,Fallback;
++  }
++  SoloBreakeven soloBreakeven;
++  bool soloStopOnly;
+   Order cancelledProtection;
+   Order stopToTighten;
+   readonly HashSet<AccountItem> reported=new HashSet<AccountItem>();
+@@ -104,6 +103,9 @@
+   ExecutionMark[] marks=new ExecutionMark[0];
+   readonly ExitLifecycleGate exitGate=new ExitLifecycleGate();
+   readonly List<Order> companionTakes=new List<Order>();
++  readonly HashSet<Order> manualExits=new HashSet<Order>();
++  int manualExitDirection;
++  Order manualFlatFill;
+   readonly HashSet<Order> executedExits=new HashSet<Order>();
+   readonly Dictionary<Order,int> executionFills=new Dictionary<Order,int>();
+   readonly HashSet<string> seenFills=new HashSet<string>();
+@@ -161,7 +163,7 @@
+    stack.Children.Add(summary);
+    var row=new UniformGrid{Columns=3};
+    autoButton=Button("Авто $300",ToggleAuto);
+-   beButton=Button("Б/У + ком.",Breakeven);beButton.Background=Brushes.DarkGreen;beButton.ToolTip="Если рынок уже прошёл Б/У — перенести стоп. Если цена ещё не дошла до Б/У — поставить лимитный выход.";
++   beButton=Button("Б/У + ком.",Breakeven);beButton.Background=Brushes.DarkGreen;beButton.ToolTip="Один стоп в Б/У с комиссией на весь остаток. Прежние заявки на выход снимаются после проверки цены.";
+    var prices=new UniformGrid{Columns=3};
+    var runners=new UniformGrid{Columns=3};
+    row.Children.Add(autoButton);
+@@ -276,11 +278,12 @@
+   {
+    if(a==selected)return;
+    if(runnerPosition)return;
++   soloBreakeven=null;soloStopOnly=false;ResetManualExits();
+    if(selected!=null){selected.PositionUpdate-=PositionChanged;selected.OrderUpdate-=OrderChanged;selected.AccountItemUpdate-=AccountChanged;selected.ExecutionUpdate-=ExecutionChanged;}
+-   automatic=manualTracking=closing=false;beMove=null;recovery=null;pick=0;stopToTighten=null;Release();selected=a;stop=target=null;group="";knownDirection=managedDirection=0;hasStop=hasTarget=false;reported.Clear();marks=new ExecutionMark[0];
++   automatic=manualTracking=closing=false;beMove=null;pick=0;stopToTighten=null;Release();selected=a;stop=target=null;group="";knownDirection=managedDirection=0;hasStop=hasTarget=false;reported.Clear();marks=new ExecutionMark[0];
+     simCommissionChecked=false;simFillCount=-1;
+     breakoutEnabled=breakoutPosition=breakoutChangeFailed=breakoutClosed=ocoPicking=false;
+-    breakevenRequestUntil=DateTime.MinValue;cancelledProtection=null;
++    cancelledProtection=null;
+     breakoutAttemptedPrice=null;
+     runnerArmed=false;ClearRunnerPosition();
+    exitGate.Reset();companionTakes.Clear();executedExits.Clear();executionFills.Clear();seenFills.Clear();reconcilePending=false;startupPending=AutoProtectOnLoad;
+@@ -301,6 +304,7 @@
+      if(selector!=null)Bind(selector.SelectedAccount);
+     }
+     ReadPosition();
++    TrackManualExits();
+     if(!double.IsNaN(cursorY))RenderCursorPreview();
+     if(startupPending&&selected!=null&&Connected()&&SupportedContract()&&(selected.Name.IndexOf("OUP",StringComparison.OrdinalIgnoreCase)>=0||selected.Name=="Sim101")&&(AllowLiveOrders||selected.Name=="Sim101"))
+     {
+@@ -308,8 +312,8 @@
+      else if(qty>0)message="Автостарт ожидает закрытия текущей позиции. Для её защиты нажмите АВТО вручную.";
+     }
+     if(beMove!=null)AdvanceBreakeven();
+-    ObserveRecoveryExit();
+-    ProcessBreakevenRequest();
++    AdvanceSoloBreakeven();
++    CancelManualExitsAfterFlat();
+     if(!reconcilePending&&(automatic||manualTracking||runnerPosition))Reconcile();
+     if(reconcilePending&&DateTime.UtcNow>=reconcileAfter){reconcilePending=false;Reconcile();}
+      TryBreakoutBreakeven();
+@@ -333,7 +337,7 @@
+     accountText.Text=selected.Name+" · "+connection;
+     accountText.ToolTip=accountText.Text;
+     summary.Text=summarized?"Бал. "+balance+" · День "+day:"Нет расчёта для этого счёта";
+-    summary.ToolTip=selected.Name+" · "+connection+" · v12.08-Compact"+
++    summary.ToolTip=selected.Name+" · "+connection+" · v12.15-Compact"+
+      (summarized?"\nБаланс с комиссией: "+balance+"\nСегодня чистыми: "+day:"\nБаланс / день с комиссией: OneUp Evaluation или Sim101");
+     if(simulation)summary.ToolTip+="\nДень с 17:00 Нью-Йорк · комиссия по ставке OneUp\nШаблон NinjaTrader: "+(selected.Commission==null?"ещё не назначен":selected.Commission.Name);
+     UpdateAutoButton(automatic);
+@@ -511,9 +515,10 @@
+   {
+    lock(sync)
+    {
++    if(soloBreakeven!=null){message="Б/У: дождитесь подтверждения стопа.";return;}
+     if(runnerArmed){runnerArmed=false;message="Новые входы в режиме раннера отключены.";UpdateBreakoutButton();return;}
+     if(!Writable(false))return;
+-    if(closing||runnerPosition||writing||beMove!=null||recovery!=null||cancelledProtection!=null||
++    if(closing||runnerPosition||writing||beMove!=null||cancelledProtection!=null||
+        reconcilePending&&DateTime.UtcNow<reconcileAfter||qty==0&&(Live(stop)||Live(target)))
+     {message="Раннер: дождитесь подтверждения позиции и текущих заявок.";return;}
+     RunnerHandoff handoff=null;
+@@ -569,8 +574,8 @@
+   }
+   void TryBreakoutBreakeven()
+   {
+-   if(!breakoutEnabled||!breakoutPosition||breakoutClosed||breakoutChangeFailed||recovery!=null||!automatic||writing||closing||beMove!=null||
+-      cancelledProtection!=null||breakevenRequestUntil!=DateTime.MinValue||
++   if(!breakoutEnabled||!breakoutPosition||breakoutClosed||breakoutChangeFailed||!automatic||writing||closing||beMove!=null||
++      cancelledProtection!=null||soloBreakeven!=null||
+       reconcilePending&&DateTime.UtcNow<reconcileAfter||!Ready(stop)||!Ready(target)||
+       string.IsNullOrEmpty(stop.Oco)||stop.Oco!=target.Oco||!Writable(true))return;
+    if(selected.Connection.PriceStatus!=ConnectionStatus.Connected)return;
+@@ -608,8 +613,10 @@
+   {return exitGate.CanChange(x,Ready(x)&&x.Filled<x.Quantity&&!MarketStopFilling(x));}
+   bool RunnerOwn(Order x){return x!=null&&(x==runnerStop||runnerBrackets.Any(b=>b.Stop==x||b.Target==x)||
+    runnerHandoff!=null&&(runnerHandoff.Stop==x||runnerHandoff.Target==x));}
+-  bool Own(Order x){return x!=null&&(ReferenceEquals(x,stop)||ReferenceEquals(x,target)||RunnerOwn(x));}
+-  bool ClosingSide(Order x){return knownDirection==1?x.OrderAction==OrderAction.Sell:x.OrderAction==OrderAction.Buy||x.OrderAction==OrderAction.BuyToCover;}
++  bool Own(Order x){return x!=null&&(ReferenceEquals(x,stop)||ReferenceEquals(x,target)||x==soloBreakeven?.Sent||RunnerOwn(x));}
++  bool ClosingSide(Order x){return ClosingSide(x,knownDirection);}
++  bool ClosingSide(Order x,int direction)
++  {return direction==1?x.OrderAction==OrderAction.Sell:direction==-1&&(x.OrderAction==OrderAction.Buy||x.OrderAction==OrderAction.BuyToCover);}
+   bool IsClosingStop(Order x)
+   {return ClosingSide(x)&&(x.OrderType==OrderType.StopMarket||x.OrderType==OrderType.StopLimit);}
+   bool IsManualStop(Order x)
+@@ -617,6 +624,48 @@
+   Order[] ActiveOrders()
+   {lock(selected.Orders)return selected.Orders.Where(Live).ToArray();}
+   bool SameContract(Order x){return x.Instrument.FullName==Instrument.FullName;}
++  bool IsManualExit(Order o)
++  {
++   return o.OrderEntry==OrderEntry.Manual&&string.IsNullOrEmpty(o.Name)&&
++    (o.OrderType==OrderType.StopMarket||o.OrderType==OrderType.StopLimit||o.OrderType==OrderType.Limit);
++  }
++  void ResetManualExits()
++  {
++   manualExits.Clear();manualExitDirection=0;manualFlatFill=null;
++  }
++  void TrackManualExits()
++  {
++   if(qty==0||manualFlatFill!=null||!Connected()||!AllowLiveOrders&&selected.Name!="Sim101")return;
++   if(manualExitDirection!=knownDirection)
++   {ResetManualExits();manualExitDirection=knownDirection;}
++   foreach(var order in ActiveOrders().Where(o=>SameContract(o)&&ClosingSide(o)&&IsManualExit(o)))
++    manualExits.Add(order);
++  }
++  void CancelManualExitsAfterFlat()
++  {
++   if(manualFlatFill==null||qty!=0||stopped||writing||!Writable(false)||qty!=0)return;
++   var active=ActiveOrders();
++   var remaining=active.Where(manualExits.Contains).ToArray();
++   if(remaining.Length==0){ResetManualExits();return;}
++   if(!Acquire())return;
++   var candidates=remaining.Where(o=>exitGate.CanCancel(o,Ready(o)||o.OrderState==OrderState.TriggerPending,
++    !string.IsNullOrEmpty(o.Oco)&&(o.Oco==manualFlatFill.Oco||
++     manualExits.Any(s=>s!=o&&s.Oco==o.Oco&&ExitFilled(s))||
++     active.Any(s=>s.Oco==o.Oco&&!manualExits.Contains(s))))).ToArray();
++   var cancel=candidates.Where(o=>string.IsNullOrEmpty(o.Oco)).Concat(candidates.Where(o=>!string.IsNullOrEmpty(o.Oco))
++    .GroupBy(o=>o.Oco).Select(g=>g.First())).ToArray();
++   if(cancel.Length==0)return;
++   try
++   {
++    if(!Writable(false)||qty!=0)return;
++    foreach(var order in candidates)exitGate.SentCancel(order);
++    writing=true;
++    selected.Cancel(cancel);
++    message="Позиция закрыта. Отмена оставшихся ручных стопов и тейков отправлена.";
++   }
++   catch(Exception ex){message="Проверьте оставшиеся ручные заявки: "+ex.Message;}
++   finally{writing=false;}
++  }
+   bool RestingTake(Order x)
+   {
+    if(x.OrderType==OrderType.Limit)return Ready(x);
+@@ -650,7 +699,7 @@
+   {
+    lock(sync)
+    {
+-    if(!Writable(true))return;
++    if(soloBreakeven!=null||!Writable(true))return;
+     if(breakoutPosition||runnerPosition||Live(stop)||Live(target)||ForeignExits())
+     {ocoPicking=false;pick=0;message="Защита уже выставлена или есть другие заявки. OCO не дублируется.";return;}
+     if(ocoPicking&&pick==0&&hasStop&&hasTarget&&qty==ocoPickQuantity&&knownDirection==ocoPickDirection)
+@@ -679,7 +728,7 @@
+     pick=0;e.Handled=true;
+     lock(sync)
+     {
+-     if(beMove==null&&Writable(true)&&CanTighten()&&stop==stopToTighten&&Acquire())
++     if(beMove==null&&soloBreakeven==null&&Writable(true)&&CanTighten()&&stop==stopToTighten&&Acquire())
+      {
+       beMove=new BreakevenMove{Stop=stop,ExtraStops=new Order[0],Direction=knownDirection,Quantity=qty,ManualPrice=price,Deadline=DateTime.UtcNow.AddSeconds(5)};
+       AdvanceBreakeven();
+@@ -755,8 +804,8 @@
+    lock(sync)
+    {
+     if(runnerPosition){message="Текущую позицию ведёт раннер. Новая пара не создаётся.";return;}
+-    if(beMove!=null||recovery!=null){message="Б/У уже обслуживает рабочую защиту.";return;}
+-    if(!Writable(true)||!Acquire())return;
++    if(beMove!=null){message="Б/У уже обслуживает рабочую защиту.";return;}
++    if(soloBreakeven!=null||!Writable(true)||!Acquire())return;
+     if(ForeignExits()){message="Обнаружены другие заявки по этому контракту. Они не изменены; новая пара не отправлена.";return;}
+     if(!hasTarget||(!automatic&&!hasStop)){message="Сначала укажите стоп и тейк.";return;}
+     double sp=automatic&&!IsNasdaqLayout()?RiskMath.Price(average,qty,knownDirection,Instrument.MasterInstrument.PointValue,TickSize,RiskBudget,ContractCommission):plannedStop;
+@@ -790,208 +839,154 @@
+    lock(sync)
+    {
+     if(!Writable(true))return;
+-    if(runnerPosition&&selector!=null&&selector.SelectedAccount!=selected)
+-    {message="Б/У: сначала выберите счёт текущего раннера.";return;}
+-    if(beMove!=null)
+-    {
+-     AdvanceBreakeven();
+-     if(beMove!=null){message="Б/У: предыдущий запрос ещё обрабатывается.";return;}
+-    }
+-    breakevenRequestDirection=knownDirection;
+-    breakevenRequestQuantity=qty;
+-    breakevenRequestAverage=average;
+-    breakevenRequestUntil=DateTime.UtcNow.AddSeconds(8);
+-    ProcessBreakevenRequest();
+-   }
+-  }
+-  void ProcessBreakevenRequest()
+-  {
+-    if(breakevenRequestUntil==DateTime.MinValue)return;
+-    ReadPosition();
+-    if(qty!=breakevenRequestQuantity||knownDirection!=breakevenRequestDirection||average!=breakevenRequestAverage)
+-    {breakevenRequestUntil=DateTime.MinValue;message="Размер или цена позиции изменились. Нажмите Б/У снова.";return;}
+-    if(DateTime.UtcNow>=breakevenRequestUntil||!Writable(true))
+-    {breakevenRequestUntil=DateTime.MinValue;message="Б/У не отправлен. Проверьте котировки и рабочие заявки.";return;}
+-    if(writing||reconcilePending&&DateTime.UtcNow<reconcileAfter)
+-    {message="Б/У: жду подтверждения защиты и размера позиции.";return;}
+-    var active=ActiveOrders();
+-    var exits=active.Where(x=>SameContract(x)&&ClosingSide(x)).ToArray();
+-    var runnerOrders=RunnerOrders().ToArray();
+-    var tracked=runnerOrders.Concat(new[]{stop,target,recovery?.Stop,recovery?.Limit}).Concat(companionTakes)
+-     .Where(x=>x!=null).Distinct().ToArray();
+-    if(exits.Concat(tracked).Any(x=>x.OrderState==OrderState.CancelPending||x.OrderState==OrderState.CancelSubmitted))
+-    {message="Б/У: жду подтверждения отмены прежней заявки.";return;}
+-    bool fillSettled=!breakoutClosed&&!(recovery?.Closed??false)&&
+-     (!runnerPosition||RiskMath.RunnerPositionConfirmed(qty,runnerExpectedQuantity))&&
+-     !tracked.Any(x=>x.OrderState==OrderState.Filled&&!executedExits.Contains(x));
+-    bool fresh=RiskMath.CanStartFreshBreakeven(qty,exits.Length>0,tracked.Any(Live),fillSettled);
+-    if(fresh)
+-    {
+-     if(runnerPosition||closing||cancelledProtection!=null)
+-     {automatic=runnerArmed=breakoutEnabled=false;startupPending=false;}
+-     ClearRunnerPosition();ClearBreakoutPosition();
+-     stop=target=cancelledProtection=null;recovery=null;group="";
+-     closing=false;managedDirection=0;manualTracking=false;hasStop=hasTarget=false;
+-     companionTakes.Clear();
+-    }
+-    else if(!fillSettled||closing||cancelledProtection!=null)
+-    {message="Б/У: жду подтверждения защиты и размера позиции.";return;}
+-    if(runnerPosition)
+-    {
+-     breakevenRequestUntil=DateTime.MinValue;
+-     if(runnerFault){message="Б/У: часть заявок раннера ещё активна. Проверьте рабочую защиту.";return;}
+-     runnerManualBe=true;message="Раннер: Б/У запрошен, жду допустимую котировку.";Reconcile();return;
+-    }
+-    if(State!=State.Realtime||selected.Connection.PriceStatus!=ConnectionStatus.Connected)
+-    {message="Б/У: жду свежих котировок.";return;}
+-    double quote=knownDirection==1?GetCurrentBid():GetCurrentAsk();
+-    if(double.IsNaN(quote)||double.IsInfinity(quote)||quote<=0){message="Б/У: жду текущую котировку.";return;}
+-    double breakevenPrice=NetBreakevenPrice();
+-    ObserveRecoveryExit();
+-    RecognizeBreakevenProtection(exits);
+-    bool useStop=RiskMath.BreakevenNeedsStop(knownDirection,quote,breakevenPrice);
+-    if(!useStop&&(Live(stop)&&!Ready(stop)||Live(target)&&!Ready(target)))
+-    {message="Б/У: жду подтверждения защитных заявок.";return;}
+-    if(recovery!=null&&(!Live(recovery.Stop)||!Live(recovery.Limit)))
+-    {message="Б/У: жду завершения прежней связки OCO.";return;}
+-    breakevenRequestUntil=DateTime.MinValue;
+-    if(beMove!=null)return;
+-     if(recovery!=null)
++    if(selector!=null&&selector.SelectedAccount!=selected)
++    {message="Б/У: выбран другой счёт.";return;}
++    if(beMove!=null||soloBreakeven!=null)
++    {message="Б/У: предыдущий запрос ещё обрабатывается.";return;}
++    if(!Acquire())return;
++    soloBreakeven=new SoloBreakeven{Quantity=qty,Direction=knownDirection,Average=average,Price=NetBreakevenPrice(),
++     Deadline=DateTime.UtcNow.AddSeconds(8)};
++    AdvanceSoloBreakeven();
++   }
++  }
++  bool ReplaceableExit(Order order)
++  {
++   if(!IsClosingStop(order)&&order.OrderType!=OrderType.Limit)return false;
++   if(order.OrderEntry==OrderEntry.Manual)return string.IsNullOrEmpty(order.Name);
++   return Own(order)||order.Name=="MNQPanel.Stop"||order.Name=="MNQPanel.Target"||
++    order.Name=="MNQPanel.Runner"||order.Name=="MNQPanel.RunnerMain.Stop"||order.Name=="MNQPanel.RunnerMain.Target";
++  }
++  bool SameSoloPosition(SoloBreakeven move)
++  {return qty==move.Quantity&&knownDirection==move.Direction&&average==move.Average;}
++  double SoloQuote()
++  {
++   if(State!=State.Realtime||selected.Connection.PriceStatus!=ConnectionStatus.Connected)return 0;
++   double price=knownDirection==1?GetCurrentBid():GetCurrentAsk();
++   return double.IsNaN(price)||double.IsInfinity(price)||price<=0?0:price;
++  }
++  void FailSoloBreakeven(SoloBreakeven move,string status)
++  {
++   soloBreakeven=null;
++   if(move.Mutated)
++   {
++    automatic=manualTracking=false;startupPending=AutoProtectOnLoad;
++    if(runnerPosition)runnerFault=true;
++   }
++   message=status;
++  }
++  void AdvanceSoloBreakeven()
++  {
++   var move=soloBreakeven;
++   if(move==null||writing)return;
++   if(!Writable(true)||!SameSoloPosition(move)||move.Fill||move.Error||
++      (selector!=null&&selector.SelectedAccount!=selected)||DateTime.UtcNow>=move.Deadline)
++   {FailSoloBreakeven(move,"Б/У не подтверждён. Проверьте позицию и рабочие заявки.");return;}
++   if(reconcilePending&&DateTime.UtcNow<reconcileAfter)return;
++   var active=ActiveOrders();
++   var exits=active.Where(o=>SameContract(o)&&ClosingSide(o)).ToArray();
++   bool sentOutsideSnapshot=move.Sent!=null&&Live(move.Sent)&&!exits.Contains(move.Sent);
++   if(sentOutsideSnapshot)return;
++   if(move.Previous==null)
++   {
++    var tracked=RunnerOrders().Concat(new[]{stop,target}).Concat(companionTakes)
++     .Where(o=>o!=null).Distinct().ToArray();
++    if(tracked.Any(o=>Live(o)&&!exits.Contains(o))||
++       tracked.Any(o=>ExitFilled(o)&&!executedExits.Contains(o))||
++       runnerPosition&&!RiskMath.RunnerPositionConfirmed(qty,runnerExpectedQuantity)||
++       exits.Any(o=>o.OrderState==OrderState.CancelPending||o.OrderState==OrderState.CancelSubmitted))
++    {message="Б/У: жду подтверждения позиции и прежних заявок.";return;}
++    if(exits.Any(o=>!ReplaceableExit(o)||!string.IsNullOrEmpty(o.Oco)&&
++       active.Any(s=>s.Oco==o.Oco&&!exits.Contains(s))))
++    {FailSoloBreakeven(move,"Б/У: найдена заявка стратегии или OCO с другой заявкой. Защита сохранена.");return;}
++    if(exits.Any(o=>!CanChangeExit(o)||o.OrderState==OrderState.PartFilled||o.Filled!=0))
++    {message="Б/У: жду подтверждения рабочих заявок.";return;}
++    double quote=SoloQuote();
++    if(quote==0){message="Б/У: жду котировку.";return;}
++    if(!RiskMath.BreakevenNeedsStop(knownDirection,quote,move.Price))
++    {FailSoloBreakeven(move,"Стоп Б/У пока за рынком. Прежние заявки сохранены.");return;}
++    move.Previous=exits;
++    move.Keep=exits.Where(o=>o.OrderType==OrderType.StopMarket&&
++     (string.IsNullOrEmpty(o.Oco)||active.Count(s=>s.Oco==o.Oco)==1))
++     .OrderByDescending(o=>knownDirection*o.StopPrice).FirstOrDefault();
++    if(move.Keep!=null)move.Price=RiskMath.NeverLoosen(move.Keep.StopPrice,move.Price,knownDirection);
++    var remove=exits.Where(o=>o!=move.Keep).ToArray();
++    if(remove.Length!=0)
++    {
++     var cancel=remove.Where(o=>string.IsNullOrEmpty(o.Oco)).Concat(remove.Where(o=>!string.IsNullOrEmpty(o.Oco))
++      .GroupBy(o=>o.Oco).Select(g=>g.First())).ToArray();
++     try
+      {
+-      message=recovery.Awaiting?"Лимит Б/У уже отправлен. Жду подтверждения.":"Лимит Б/У уже выставлен.";return;
++      if(!Writable(true)||!SameSoloPosition(move)||remove.Any(o=>!CanChangeExit(o)||o.Filled!=0))
++      {FailSoloBreakeven(move,"Позиция или заявки изменились. Нажмите Б/У снова.");return;}
++      move.Mutated=true;writing=true;
++      message="Б/У: жду подтверждения отмены прежних заявок.";
++      selected.Cancel(cancel);
+      }
+-    if(Live(stop)&&!IsClosingStop(stop)){message="Б/У ожидает завершения предыдущей защиты.";return;}
+-     if(knownDirection==1)bid=quote;else ask=quote;
+-     if(!useStop)
+-     {
+-      if(exits.Length==0&&!Live(stop)&&!Live(target))PlaceFreshRecoveryPair(breakevenPrice);
+-      else PlaceRecoveryExit(breakevenPrice,quote);
+-      return;
+-     }
+-    var stops=active.Where(x=>SameContract(x)&&IsClosingStop(x)).ToList();
+-    if(Live(stop)&&!stops.Contains(stop))stops.Add(stop);
+-    var keep=Live(stop)?stop:stops.Where(x=>IsManualStop(x)&&(stops.Count==1||x.Quantity-x.Filled>=qty))
+-     .OrderBy(x=>x.Quantity-x.Filled).FirstOrDefault();
+-    if(stops.Count>0&&keep==null){message="Б/У: не удалось однозначно выбрать защитный стоп.";return;}
+-    var extra=stops.Where(x=>x!=keep).ToArray();
+-    if(!Acquire())return;
+-    beMove=new BreakevenMove{Stop=keep,ExtraStops=extra,Direction=knownDirection,Quantity=qty,Fresh=fresh,Deadline=DateTime.UtcNow.AddSeconds(5)};
+-    AdvanceBreakeven();
+-  }
+-  void RecognizeBreakevenProtection(Order[] exits)
+-  {
+-   if(Live(stop)||Live(target)||exits.Length==0||exits.Length>2)return;
+-   // After a chart reload the account still has the submitted orders, but this indicator instance has no references.
+-   var savedStop=exits.FirstOrDefault(x=>x.Name=="MNQPanel.Stop"&&x.OrderEntry==OrderEntry.Automated&&
+-    IsClosingStop(x)&&CanChangeExit(x)&&x.Quantity-x.Filled==qty&&
+-    !string.IsNullOrEmpty(x.Oco)&&x.Oco.StartsWith("MNQRP_",StringComparison.Ordinal));
+-   if(savedStop==null)return;
+-   var savedTarget=exits.FirstOrDefault(x=>x!=savedStop);
+-   if(savedTarget!=null&&(savedTarget.Name!="MNQPanel.Target"||savedTarget.OrderEntry!=OrderEntry.Automated||
+-    savedTarget.OrderType!=OrderType.Limit||savedTarget.Oco!=savedStop.Oco||
+-    !CanChangeExit(savedTarget)||savedTarget.Quantity-savedTarget.Filled!=qty))return;
+-   stop=savedStop;target=savedTarget;group=savedStop.Oco;managedDirection=knownDirection;
+-  }
+-  void PlaceFreshRecoveryPair(double price)
+-  {
++     catch(Exception ex){FailSoloBreakeven(move,"Б/У: проверьте результат отмены. "+ex.Message);}
++     finally{writing=false;}
++     return;
++    }
++   }
++   if(exits.Any(o=>o!=move.Keep&&o!=move.Sent&&!move.Previous.Contains(o))||
++      move.Previous.Any(o=>o.Filled!=0||o.OrderState==OrderState.Filled||o.OrderState==OrderState.Rejected))
++   {FailSoloBreakeven(move,"Состав заявок изменился. Проверьте позицию и стоп.");return;}
++   if(move.Previous.Any(o=>o!=move.Keep&&o.OrderState!=OrderState.Cancelled))return;
++   if(exits.Any(o=>o!=move.Keep&&o!=move.Sent))return;
++   if(move.Sent!=null)
++   {
++    if(!Live(move.Sent)){FailSoloBreakeven(move,"Стоп Б/У не принят. Проверьте текущую защиту.");return;}
++    if(!Ready(move.Sent)||move.Sent.Quantity!=qty||Math.Abs(move.Sent.StopPrice-move.Price)>=TickSize*.1)return;
++    CompleteSoloBreakeven(move);
++    return;
++   }
++   if(move.Keep!=null&&!CanChangeExit(move.Keep))
++   {FailSoloBreakeven(move,"Рабочий стоп изменился. Проверьте текущую защиту.");return;}
++   double now=SoloQuote();
++   if(now==0)return;
++   if(!RiskMath.BreakevenNeedsStop(knownDirection,now,move.Price))
++   {
++    if(move.Keep!=null)
++    {FailSoloBreakeven(move,"Цена вернулась за Б/У. Рабочий стоп сохранён.");return;}
++    move.Price=RiskMath.Price(average,qty,knownDirection,Instrument.MasterInstrument.PointValue,TickSize,RiskBudget,ContractCommission);
++    if(!RiskMath.BreakevenNeedsStop(knownDirection,now,move.Price))return;
++    move.Fallback=true;
++   }
+    try
+    {
+-    if(!Writable(true)||qty!=breakevenRequestQuantity||knownDirection!=breakevenRequestDirection||average!=breakevenRequestAverage)
+-    {message="Позиция изменилась перед отправкой. Нажмите Б/У снова.";return;}
+-    double riskPrice=RiskMath.Price(average,qty,knownDirection,Instrument.MasterInstrument.PointValue,TickSize,RiskBudget,ContractCommission);
+-    if(!ValidStop(riskPrice))return;
+-    if(ActiveOrders().Any(x=>SameContract(x)&&ClosingSide(x)))
+-    {message="Б/У: появилась другая заявка на выход. Нажмите Б/У после проверки защиты.";return;}
+-    if(!Acquire())return;
+-    writing=true;
+-    group=ExitLifecycleGate.NewOcoGroup();
+-    OrderAction action=knownDirection==1?OrderAction.Sell:OrderAction.BuyToCover;
+-    stop=selected.CreateOrder(Instrument,action,OrderType.StopMarket,OrderEntry.Automated,TimeInForce.Gtc,qty,0,riskPrice,group,"MNQPanel.Stop",NinjaTrader.Core.Globals.MaxDate,null);
+-    target=selected.CreateOrder(Instrument,action,OrderType.Limit,OrderEntry.Automated,TimeInForce.Gtc,qty,price,0,group,"MNQPanel.Target",NinjaTrader.Core.Globals.MaxDate,null);
+-    recovery=new RecoveryExit{Stop=stop,Limit=target};
+-    managedDirection=knownDirection;manualTracking=true;plannedStop=riskPrice;hasStop=true;hasTarget=false;
+-    AwaitRecoveryExit(price,qty);
+-    lastChange=DateTime.UtcNow;
+-    selected.Submit(new[]{stop,target});
+-   }
+-   catch(Exception ex){message="Б/У: проверьте результат отправки новой защиты. "+ex.Message;}
++    if(!Writable(true)||!SameSoloPosition(move)||
++       ActiveOrders().Any(o=>SameContract(o)&&ClosingSide(o)&&o!=move.Keep))
++    {FailSoloBreakeven(move,"Позиция или заявки изменились. Нажмите Б/У снова.");return;}
++    move.Mutated=true;writing=true;move.Deadline=DateTime.UtcNow.AddSeconds(8);
++    message="Стоп отправлен. Жду подтверждения брокера.";
++    if(move.Keep==null)
++    {
++     OrderAction action=knownDirection==1?OrderAction.Sell:OrderAction.BuyToCover;
++     move.Sent=selected.CreateOrder(Instrument,action,OrderType.StopMarket,OrderEntry.Automated,
++      TimeInForce.Gtc,qty,0,move.Price,"","MNQPanel.Stop",NinjaTrader.Core.Globals.MaxDate,null);
++     selected.Submit(new[]{move.Sent});
++    }
++    else
++    {
++     move.Sent=move.Keep;
++     if(move.Sent.Quantity==qty&&Math.Abs(move.Sent.StopPrice-move.Price)<TickSize*.1)
++     {CompleteSoloBreakeven(move);return;}
++     if(!CanChangeExit(move.Sent))
++     {FailSoloBreakeven(move,"Состояние стопа изменилось. Проверьте защиту.");return;}
++     move.Sent.StopPriceChanged=move.Price;move.Sent.QuantityChanged=qty;
++     selected.Change(new[]{move.Sent});
++    }
++   }
++   catch(Exception ex){FailSoloBreakeven(move,"Б/У: проверьте результат отправки. "+ex.Message);}
+    finally{writing=false;}
+   }
+-  void PlaceRecoveryExit(double price,double quote)
+-  {
+-   if(writing||reconcilePending&&DateTime.UtcNow<reconcileAfter)
+-   {message="Б/У: жду подтверждения размера позиции.";return;}
+-   // Never add a separate exit beside an unlinked or incomplete protective order.
+-   if(!CanChangeExit(stop)||!IsClosingStop(stop)||stop.Name!="MNQPanel.Stop"||stop.OrderEntry!=OrderEntry.Automated||
+-      string.IsNullOrEmpty(stop.Oco)||stop.Oco!=group||!group.StartsWith("MNQRP_",StringComparison.Ordinal)||
+-      stop.Quantity-stop.Filled!=qty||knownDirection*(quote-stop.StopPrice)<=0)
+-   {message="Лимит Б/У требует подтверждённого автостопа на всю позицию.";return;}
+-   Order[] snapshot;lock(selected.Orders)snapshot=selected.Orders.ToArray();
+-   if(snapshot.Any(o=>Live(o)&&SameContract(o)&&ClosingSide(o)&&!Own(o)))
+-   {message="Б/У: есть другая заявка на выход. Защита сохранена.";return;}
+-   bool create=!Live(target);
+-   if(create?(target!=null||stop.Filled!=0||snapshot.Any(o=>o!=stop&&SameContract(o)&&o.Oco==group)):
+-      (!CanChangeExit(target)||target.OrderType!=OrderType.Limit||!ClosingSide(target)||target.Oco!=group||target.Quantity-target.Filled!=qty))
+-   {message="Б/У: не удалось подтвердить единую рабочую OCO-пару.";return;}
+-   if(!Acquire())return;
+-   try
+-   {
+-    writing=true;
+-    if(create)
+-    {
+-     OrderAction action=knownDirection==1?OrderAction.Sell:OrderAction.BuyToCover;
+-     target=selected.CreateOrder(Instrument,action,OrderType.Limit,OrderEntry.Automated,TimeInForce.Gtc,qty,price,0,group,"MNQPanel.Target",NinjaTrader.Core.Globals.MaxDate,null);
+-    }
+-    recovery=new RecoveryExit{Stop=stop,Limit=target};
+-    managedDirection=knownDirection;
+-    if(!automatic)manualTracking=true;
+-    if(!create&&Math.Abs(target.LimitPrice-price)<TickSize*.1)
+-    {
+-     hasTarget=true;plannedTarget=price;
+-     message="Лимит Б/У подтверждён: "+price.ToString("0.#####");
+-     return;
+-    }
+-    AwaitRecoveryExit(price,qty+target.Filled);
+-    lastChange=DateTime.UtcNow;
+-    if(create)selected.Submit(new[]{target});
+-    else
+-    {
+-     target.LimitPriceChanged=price;target.QuantityChanged=qty+target.Filled;
+-     selected.Change(new[]{target});
+-    }
+-   }
+-   catch(Exception ex)
+-   {
+-    // Keep the request fenced if the transport result is unknown.
+-    message="Лимит Б/У: проверьте исход отправки. "+ex.Message;
+-   }
+-   finally{writing=false;}
+-  }
+-  void AwaitRecoveryExit(double price,int total)
+-  {
+-   recovery.Price=price;recovery.Total=total;recovery.Awaiting=true;
+-   recovery.Deadline=DateTime.UtcNow.AddSeconds(5);
+-   message="Лимит Б/У отправлен. Жду подтверждения.";
+-  }
+-  void ObserveRecoveryExit()
+-  {
+-   if(recovery==null)return;
+-   if(RiskMath.CanReleaseBreakevenPair(Live(recovery.Stop),Live(recovery.Limit),
+-      ExitFilled(recovery.Stop)||ExitFilled(recovery.Limit)))
+-   {
+-    if(stop==recovery.Stop){stop=null;hasStop=false;}
+-    if(target==recovery.Limit){target=null;hasTarget=false;}
+-    recovery=null;group="";
+-    return;
+-   }
+-   if(!recovery.Awaiting)return;
+-   if(Ready(recovery.Limit)&&recovery.Limit.Quantity==recovery.Total&&Math.Abs(recovery.Limit.LimitPrice-recovery.Price)<TickSize*.1)
+-   {
+-    recovery.Awaiting=false;plannedTarget=recovery.Price;hasTarget=true;
+-    message="Лимит Б/У подтверждён: "+plannedTarget.ToString("0.#####");
+-   }
+-   else if(DateTime.UtcNow>=recovery.Deadline&&Live(recovery.Limit))
+-    message="Лимит Б/У не подтверждён. Проверьте рабочие заявки.";
++  void CompleteSoloBreakeven(SoloBreakeven move)
++  {
++   stop=move.Sent;target=cancelledProtection=null;group=stop.Oco??"";
++   closing=false;managedDirection=knownDirection;soloStopOnly=true;
++   manualTracking=true;startupPending=false;plannedStop=stop.StopPrice;hasStop=true;hasTarget=false;
++   ClearRunnerPosition();ClearBreakoutPosition();companionTakes.Clear();lastChange=DateTime.UtcNow;
++   soloBreakeven=null;
++   message=move.Fallback?"Цена вернулась за Б/У. Восстановлен защитный стоп.":"Один стоп Б/У + комиссия подтверждён. Тейка нет.";
+   }
+   void EndBreakeven(string status){beMove=null;message=status;}
+   void AdvanceBreakeven()
+@@ -1011,8 +1006,6 @@
+     {if(move.AutomaticBreakout)breakoutChangeFailed=true;EndBreakeven("Перенос в Б/У не подтверждён. Проверьте рабочий стоп и его количество.");return;}
+    if(move.Sent)return;
+    var active=ActiveOrders();
+-   if(move.Fresh&&(average!=breakevenRequestAverage||active.Any(x=>SameContract(x)&&ClosingSide(x))))
+-   {EndBreakeven("Позиция или заявки изменились перед отправкой. Нажмите Б/У снова.");return;}
+    if(ExitInFlight(active)||!tightening&&active.Any(x=>SameContract(x)&&IsClosingStop(x)&&x!=move.Stop&&!move.ExtraStops.Contains(x)))
+    {EndBreakeven("Состав заявок изменился. Проверьте заявки перед повторным Б/У.");return;}
+    if(move.Stop!=null&&!CanChangeExit(move.Stop)){message="Б/У: жду подтверждения рабочего стопа.";return;}
+@@ -1127,8 +1120,14 @@
+     bool fresh=fillOrder!=null&&seenFills.Add(e.Execution.ExecutionId+"|"+e.Execution.OrderId);
+     if(fresh)
+     {
++     if(soloBreakeven!=null)soloBreakeven.Fill=true;
++     if(manualFlatFill!=null&&e.Execution.Position!=0)ResetManualExits();
++     if(e.Execution.Position==0&&ClosingSide(fillOrder,manualExitDirection))
++     {
++      manualFlatFill=fillOrder;
++      exitGate.Execution(fillOrder,true);
++     }
+      int previous;executionFills.TryGetValue(fillOrder,out previous);executionFills[fillOrder]=previous+e.Execution.Quantity;
+-     breakevenRequestUntil=DateTime.MinValue;
+      if(fillOrder.OrderType==OrderType.StopMarket)exitGate.MarketStopExecution(fillOrder);
+      if(runnerPosition)runnerExpectedQuantity=Math.Abs(e.Execution.Position);
+      reconcilePending=true;reconcileAfter=DateTime.UtcNow.AddMilliseconds(300);
+@@ -1140,7 +1139,6 @@
+     {
+      exitGate.Execution(fillOrder,e.Execution.Position==0,fullyFilled);
+      if(fresh&&breakoutPosition&&e.Execution.Position==0)breakoutClosed=true;
+-      if(fresh&&recovery!=null&&e.Execution.Position==0)recovery.Closed=true;
+     }
+     ReadPosition();
+     // On the first fill, skip the settling delay only when the execution and the account snapshot agree.
+@@ -1156,11 +1154,23 @@
+    lock(sync)
+    {
+     if(sender!=selected)return;
++    if(SameContract(e.Order)&&qty>0&&manualFlatFill==null&&ClosingSide(e.Order)&&IsManualExit(e.Order))
++    {
++     if(manualExitDirection!=knownDirection){ResetManualExits();manualExitDirection=knownDirection;}
++     manualExits.Add(e.Order);
++    }
+     bool fillUpdate=SameContract(e.Order)&&(e.OrderState==OrderState.PartFilled||e.OrderState==OrderState.Filled);
+     if(fillUpdate)
+     {
+      if(e.Order.OrderType==OrderType.StopMarket)exitGate.MarketStopExecution(e.Order);
+      reconcilePending=true;reconcileAfter=DateTime.UtcNow.AddMilliseconds(300);
++    }
++    var replacement=soloBreakeven;
++    if(replacement!=null&&(e.Order==replacement.Sent||replacement.Previous!=null&&replacement.Previous.Contains(e.Order)))
++    {
++     if(fillUpdate)replacement.Fill=true;
++     if(e.Error!=ErrorCode.NoError||e.OrderState==OrderState.Rejected)replacement.Error=true;
++     return;
+     }
+     if(RunnerOwn(e.Order))
+     {
+@@ -1171,16 +1181,6 @@
+     }
+     if(beMove!=null&&(e.Order==beMove.Stop||beMove.ExtraStops.Contains(e.Order))&&e.Error!=ErrorCode.NoError)
+     {if(beMove.AutomaticBreakout)breakoutChangeFailed=true;EndBreakeven("Брокер отклонил изменение Б/У. Проверьте рабочие заявки.");}
+-     if(recovery!=null&&e.Order==recovery.Limit)
+-     {
+-      if(recovery.Awaiting&&e.Error!=ErrorCode.NoError&&Ready(e.Order))
+-      {
+-       recovery=null;
+-       message="Изменение лимита Б/У отклонено. Проверьте рабочий тейк и стоп.";
+-       return;
+-      }
+-      ObserveRecoveryExit();
+-     }
+     if(!Own(e.Order)&&!companionTakes.Contains(e.Order))return;
+     if(e.Order.OrderState==OrderState.Rejected){automatic=false;breakoutEnabled=false;manualTracking=false;beMove=null;startupPending=AutoProtectOnLoad;message="ЗАЩИТНАЯ ЗАЯВКА ОТКЛОНЕНА. Проверьте позицию и заявки: "+e.Order.Name;return;}
+     ReadPosition();bool siblingFilled=stop!=null&&stop.OrderState==OrderState.Filled||target!=null&&target.OrderState==OrderState.Filled||!string.IsNullOrEmpty(e.Order.Oco)&&executedExits.Any(x=>x.Oco==e.Order.Oco);
+@@ -1193,7 +1193,7 @@
+      return;
+     }
+     if(closing&&!Live(stop)&&!Live(target)&&!companionTakes.Any(Live))
+-     {stop=target=null;group="";closing=false;managedDirection=0;companionTakes.Clear();recovery=null;ClearBreakoutPosition();}
++     {stop=target=null;group="";closing=false;managedDirection=0;companionTakes.Clear();ClearBreakoutPosition();}
+     if(!fillUpdate&&Ready(e.Order)&&!writing){TryBreakoutBreakeven();Reconcile();}
+    }
+   }
+@@ -1204,7 +1204,7 @@
+   }
+   void ClearRunnerPosition()
+   {
+-   runnerPosition=runnerFault=runnerMoveSent=runnerManualBe=false;
++   runnerPosition=runnerFault=runnerMoveSent=false;
+    runnerStop=null;runnerBrackets.Clear();runnerExpectedQuantity=null;runnerHandoff=null;
+   }
+   bool ExitFilled(Order order)
+@@ -1383,20 +1383,17 @@
+     double quote=CurrentBreakoutQuote();
+     bool singleReachedTarget=runnerBrackets.Count==0&&quote>0&&knownDirection*(quote-profit)>=0;
+     double bePrice=NetBreakevenPrice();
+-    bool moveToBe=(runnerManualBe||RiskMath.BreakoutRunnerMayMove(qty,tookProfit||singleReachedTarget,open.Length>0))
++    bool moveToBe=(RiskMath.BreakoutRunnerMayMove(qty,tookProfit||singleReachedTarget,open.Length>0))
+       &&BreakoutQuoteAllows(bePrice);
+-    if((runnerMoveSent||runnerManualBe)&&knownDirection*(runnerStop.StopPrice-bePrice)>=-TickSize*.1)
+-    {
+-     if(!runnerManualBe||open.All(b=>knownDirection*(b.Stop.StopPrice-bePrice)>=-TickSize*.1))
+-     {runnerManualBe=false;message="Раннер: стоп в Б/У с комиссией подтверждён.";}
+-    }
++    if(runnerMoveSent&&knownDirection*(runnerStop.StopPrice-bePrice)>=-TickSize*.1)
++     message="Раннер: стоп в Б/У с комиссией подтверждён.";
+     double runnerPrice=RiskMath.NeverLoosen(runnerStop.StopPrice,moveToBe?bePrice:initial,knownDirection);
+     var change=new List<Order>();
+     if(Math.Abs(runnerStop.StopPrice-runnerPrice)>TickSize*.1&&ValidStop(runnerPrice))
+     {runnerStop.StopPriceChanged=runnerPrice;change.Add(runnerStop);if(moveToBe)runnerMoveSent=true;}
+     foreach(var b in open)
+     {
+-     double p=RiskMath.NeverLoosen(b.Stop.StopPrice,runnerManualBe&&moveToBe?bePrice:initial,knownDirection);
++     double p=RiskMath.NeverLoosen(b.Stop.StopPrice,initial,knownDirection);
+      if(Math.Abs(b.Stop.StopPrice-p)>TickSize*.1&&ValidStop(p))
+      {b.Stop.StopPriceChanged=p;change.Add(b.Stop);}
+      if(Math.Abs(b.Target.LimitPrice-profit)>TickSize*.1)
+@@ -1415,7 +1412,7 @@
+   }
+   void Reconcile()
+   {
+-   if(stopped||writing||beMove!=null||!Writable(false))return;
++   if(stopped||writing||beMove!=null||soloBreakeven!=null||!Writable(false))return;
+    if(reconcilePending&&DateTime.UtcNow<reconcileAfter)return;
+    if(runnerPosition||(runnerArmed&&automatic&&qty>0&&managedDirection==0&&!closing))
+    {ReconcileRunner();return;}
+@@ -1424,7 +1421,7 @@
+     var cancelled=cancelledProtection;
+     cancelledProtection=null;
+     bool pairedFill=!string.IsNullOrEmpty(cancelled.Oco)&&executedExits.Any(x=>x.Oco==cancelled.Oco);
+-    if(qty>0&&!pairedFill&&!breakoutClosed&&!(recovery?.Closed??false))
++    if(qty>0&&!pairedFill&&!breakoutClosed)
+     {
+      automatic=breakoutEnabled=manualTracking=false;startupPending=AutoProtectOnLoad;
+      message="Защитная заявка отменена. Проверьте текущую позицию.";
+@@ -1433,11 +1430,11 @@
+    }
+    if(qty>0&&(DateTime.UtcNow-lastChange).TotalMilliseconds<750)return;
+    if(closing){message="Ожидание отмены предыдущей защиты. Новая пара пока не создаётся.";return;}
+-     if(qty>0&&(breakoutClosed||recovery!=null&&(recovery.Closed||!Live(recovery.Stop)||!Live(recovery.Limit))))
++     if(qty>0&&breakoutClosed)
+     {
+       if(Live(stop)||Live(target)){message="Проверьте рабочие заявки: жду завершения прежней OCO-пары.";return;}
+      stop=target=null;group="";managedDirection=0;hasStop=hasTarget=false;
+-      recovery=null;
++      
+      ClearBreakoutPosition();
+     }
+    if(qty>0&&managedDirection==0){exitGate.Reset();executedExits.Clear();}
+@@ -1450,9 +1447,9 @@
+     var filledLegs=candidates.Where(f=>f.OrderState==OrderState.Filled).Concat(executedExits).Distinct().ToArray();
+     var orders=candidates.Where(x=>exitGate.CanCancel(x,Ready(x),!string.IsNullOrEmpty(x.Oco)&&filledLegs.Any(f=>!ReferenceEquals(f,x)&&f.Oco==x.Oco))).ToArray();
+     foreach(var x in orders)exitGate.SentCancel(x);
+-      closing=orders.Length>0||(breakoutPosition||recovery!=null)&&candidates.Any(Live);
++      closing=orders.Length>0||(breakoutPosition)&&candidates.Any(Live);
+      if(orders.Length>0)selected.Cancel(orders);
+-    if(!candidates.Any(Live)){stop=target=null;group="";managedDirection=0;companionTakes.Clear();hasStop=hasTarget=false;recovery=null;lastChange=DateTime.MinValue;ClearBreakoutPosition();}
++    if(!candidates.Any(Live)){stop=target=null;group="";managedDirection=0;companionTakes.Clear();hasStop=hasTarget=soloStopOnly=false;lastChange=DateTime.MinValue;ClearBreakoutPosition();}
+     manualTracking=false;message=candidates.Any(Live)?"Позиция закрыта. Ожидается завершение исполнений/OCO; повторные отмены не отправляются.":
+      runnerArmed?"Раннер включён: жду входа. Тейк "+BreakoutTargetText+", один контракт остаётся.":
+      breakoutEnabled?"Пробой включён: жду входа. Тейк "+BreakoutTargetText+".":"Позиция закрыта. Защитных заявок нет.";return;
+@@ -1481,7 +1478,7 @@
+      }
+      companionTakes.Clear();companionTakes.AddRange(other.Where(x=>x.OrderType==OrderType.Limit||RestingTake(x)));
+     }
+-     bool autoTarget=AutoProfitTarget||breakoutPosition;
++     bool autoTarget=!soloStopOnly&&(AutoProfitTarget||breakoutPosition);
+      bool missingLeg=!Live(stop)||(autoTarget&&!Live(target));
+      if(automatic&&missingLeg&&(!breakoutPosition||!Live(stop)&&!Live(target)))
+     {
+@@ -1505,17 +1502,16 @@
+      if((Math.Abs(stop.StopPrice-p)>TickSize*.1||stop.Quantity!=total)&&ValidStop(p))
+      {if(stop.OrderType==OrderType.StopLimit)stop.LimitPriceChanged=StopLimitPrice(stop,p);stop.StopPriceChanged=p;stop.QuantityChanged=total;change.Add(stop);plannedStop=p;}
+     }
+-     if(CanChangeExit(target)&&(recovery==null||!recovery.Awaiting))
+-    {
+-      double t=recovery!=null?NetBreakevenPrice():automatic&&autoTarget?AutomaticTargetPrice():target.LimitPrice;
++     if(CanChangeExit(target))
++    {
++      double t=automatic&&autoTarget?AutomaticTargetPrice():target.LimitPrice;
+       if(target.Quantity!=qty+target.Filled||Math.Abs(target.LimitPrice-t)>TickSize*.1)
+       {
+        target.QuantityChanged=qty+target.Filled;target.LimitPriceChanged=t;change.Add(target);
+-       if(recovery!=null)AwaitRecoveryExit(t,target.QuantityChanged);
+-       else plannedTarget=t;
++       plannedTarget=t;
+       }
+     }
+-      if(change.Count>0&&change.All(CanChangeExit)){lastChange=DateTime.UtcNow;if(recovery==null||!recovery.Awaiting)message="Пересчёт защиты по текущему размеру позиции; ожидается подтверждение.";selected.Change(change);}
++      if(change.Count>0&&change.All(CanChangeExit)){lastChange=DateTime.UtcNow;message="Пересчёт защиты по текущему размеру позиции; ожидается подтверждение.";selected.Change(change);}
+      else if(breakoutPosition&&missingLeg)message="Пробой: проверьте стоп и тейк. Связка не восстановлена.";
+    }
+     catch(Exception ex){automatic=false;breakoutEnabled=false;message="Ошибка защиты: "+ex.Message;}
