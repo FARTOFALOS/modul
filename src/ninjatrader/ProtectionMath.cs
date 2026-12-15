@@ -7,16 +7,50 @@ namespace MNQProtection
   bool flat,confirmed,closingFillObserved;
   readonly System.Collections.Generic.HashSet<object> completed=new System.Collections.Generic.HashSet<object>();
   readonly System.Collections.Generic.HashSet<object> cancelled=new System.Collections.Generic.HashSet<object>();
+  readonly System.Collections.Generic.HashSet<object> triggeredStops=new System.Collections.Generic.HashSet<object>();
+  public void MarketStopExecution(object order){if(order!=null)triggeredStops.Add(order);}
+  public bool MarketStopIsExecuting(object order){return order!=null&&triggeredStops.Contains(order);}
+  public bool CanChange(object order,bool ready){return order!=null&&ready&&!completed.Contains(order)&&!MarketStopIsExecuting(order);}
   public void Position(bool isFlat){flat=isFlat;if(!flat)confirmed=false;else if(closingFillObserved)confirmed=true;}
   public void Execution(object order,bool isFlat){Execution(order,isFlat,true);}
   public void Execution(object order,bool isFlat,bool fullyFilled){if(order!=null&&fullyFilled){completed.Add(order);closingFillObserved=true;}flat=isFlat;if(flat&&closingFillObserved)confirmed=true;}
   public bool CanCancel(object order,bool live,bool nativeOcoHandlesIt)
-  {return flat&&confirmed&&order!=null&&live&&!nativeOcoHandlesIt&&!completed.Contains(order)&&!cancelled.Contains(order);}
+  {return flat&&confirmed&&order!=null&&live&&!nativeOcoHandlesIt&&!completed.Contains(order)&&!cancelled.Contains(order)&&!MarketStopIsExecuting(order);}
   public void SentCancel(object order){cancelled.Add(order);}
-  public void Reset(){flat=confirmed=closingFillObserved=false;completed.Clear();cancelled.Clear();}
+  public void Reset(){flat=confirmed=closingFillObserved=false;completed.Clear();cancelled.Clear();triggeredStops.Clear();}
  }
  public static class RiskMath
  {
+  public static bool BreakevenNeedsStop(int direction,double quote,double breakeven)
+  {return direction*(quote-breakeven)>0;}
+  public static bool CanStartFreshBreakeven(int quantity,bool activeExit,bool trackedLive,bool fillSettled)
+  {return quantity>0&&!activeExit&&!trackedLive&&fillSettled;}
+  public static double NetAtCursor(double entry,double cursor,int quantity,int direction,double pointValue,double fee)
+  {return quantity*(direction*(cursor-entry)*pointValue-fee);}
+  public static bool CanReleaseBreakevenPair(bool stopLive,bool limitLive,bool fillObserved)
+  {return !stopLive&&!limitLive&&!fillObserved;}
+  public static bool IsIndexProtectionInstrument(string instrument)
+  {
+   switch(instrument)
+   {
+    case "MNQ": case "MES": case "MYM": case "NQ": case "ES": case "YM": return true;
+    default: return false;
+   }
+  }
+  public static double FuturesRoundTripCommission(string instrument,double configuredFee,bool evaluationRates)
+  {
+   return evaluationRates&&!string.IsNullOrEmpty(instrument)?2*EvaluationFee(instrument,1):configuredFee;
+  }
+  public static double BreakoutDistance(string instrument,double tickSize)
+  {return IsIndexProtectionInstrument(instrument)?10:40*tickSize;}
+  public static int BreakoutMainQuantity(int positionQuantity,int contractsAlreadyProtected)
+  {return Math.Max(0,positionQuantity-1-contractsAlreadyProtected);}
+  public static bool BreakoutRunnerMayMove(int positionQuantity,bool tookProfit,bool mainOrdersActive)
+  {return positionQuantity==1&&tookProfit&&!mainOrdersActive;}
+  public static bool RunnerPositionConfirmed(int positionQuantity,int? executionPositionQuantity)
+  {return !executionPositionQuantity.HasValue||positionQuantity==executionPositionQuantity.Value;}
+  public static int RunnerHandoffSpare(int positionQuantity,int originalStopQuantity,int newStopQuantity)
+  {return positionQuantity-originalStopQuantity-newStopQuantity;}
   // Rithmic cash excludes commissions. Subtract only fees for the same current session;
   // prior settled sessions cannot be inferred from an execution snapshot.
   public static double NetSessionCash(double cash,double sessionFees){return cash-sessionFees;}

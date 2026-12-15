@@ -48,6 +48,13 @@ class RiskTests
   gate.Execution(externalExit,true);C(gate.CanCancel(take,true,false),"manual close allows one cleanup after execution");
   gate.Reset();gate.Execution(filledStop,false,false);gate.Execution(externalExit,true);
   C(gate.CanCancel(filledStop,true,false),"partial fill must not fence the unfilled remainder after external close");
+  gate.MarketStopExecution(filledStop);
+  C(!gate.CanCancel(filledStop,true,false),"a triggered stop-market remains fenced while its fills settle");
+  C(gate.CanCancel(take,true,false),"the executing stop does not block cancellation of a separate take");
+  C(RiskMath.BreakevenNeedsStop(1,101.25,101)&&!RiskMath.BreakevenNeedsStop(1,101,101),"long BE requires bid above the stop");
+  C(RiskMath.BreakevenNeedsStop(-1,98.75,99)&&!RiskMath.BreakevenNeedsStop(-1,99,99),"short BE requires ask below the stop");
+  C(RiskMath.BreakoutMainQuantity(6,0)==5&&RiskMath.BreakoutMainQuantity(3,2)==0,"runner reserves one contract");
+  C(RiskMath.BreakoutRunnerMayMove(1,true,false)&&!RiskMath.BreakoutRunnerMayMove(2,true,false)&&!RiskMath.BreakoutRunnerMayMove(1,false,false),"runner BE requires one remaining contract and its take condition");
   gate.Reset();gate.Position(false);gate.Execution(externalExit,false,true);gate.Position(true);
   C(gate.CanCancel(take,true,false),"closing execution before account flat must permit orphan-stop cleanup");
   C(!gate.CanCancel(externalExit,true,false),"late flat must not cancel completed closing order");
